@@ -1,314 +1,260 @@
 #!/usr/bin/env bash
+# Configure root SSH public-key login and disable root password login.
+# Compatible with Linux systems that use Bash and OpenSSH server.
 set -Eeuo pipefail
+umask 077
 
-# setup-root-ssh-key-login.sh
-# Install a public key for root SSH login and disable SSH password login.
-#
-# Important design note:
-# OpenSSH uses the first obtained value for many global options.
-# On Debian/Ubuntu, /etc/ssh/sshd_config often has:
-#   Include /etc/ssh/sshd_config.d/*.conf
-# near the top. If /etc/ssh/sshd_config.d/50-cloud-init.conf says
-# PasswordAuthentication yes, a later 99-*.conf saying "no" may NOT override it.
-# This script therefore writes an early 00-*.conf and verifies with `sshd -T`.
-#
-# Usage:
-#   bash setup-root-ssh-key-login.sh
-#   PUBKEY_URL=https://example.com/id_ed25519.pub bash setup-root-ssh-key-login.sh
-#   PUBKEY='ssh-ed25519 AAAA... comment' bash setup-root-ssh-key-login.sh
-#   DRY_RUN=1 bash setup-root-ssh-key-login.sh
+PUBLIC_KEY_URL="${PUBLIC_KEY_URL:-https://github.com/a9086/xianyudadiaodesirenjiaoben/releases/download/v0.2.0/cs.pub}"
+SSH_USER="${SSH_USER:-root}"
+SSHD_CONFIG="${SSHD_CONFIG:-/etc/ssh/sshd_config}"
+MANAGED_MARKER="# BEGIN setup-root-ssh-key-login managed block"
+MANAGED_END="# END setup-root-ssh-key-login managed block"
 
-PUBKEY_URL="${PUBKEY_URL:-https://github.com/a9086/xianyudadiaodesirenjiaoben/releases/download/v0.2.0/cs.pub}"
-TARGET_USER="${TARGET_USER:-root}"
-DROPIN_NAME="${DROPIN_NAME:-00-root-key-login.conf}"
-DRY_RUN="${DRY_RUN:-0}"
+log(){ printf '[INFO] %s\n' "$*"; }
+ok(){ printf '[ OK ] %s\n' "$*"; }
+warn(){ printf '[WARN] %s\n' "$*" >&2; }
+die(){ printf '[FAIL] %s\n' "$*" >&2; exit 1; }
 
-log()  { printf '\033[1;34m[INFO]\033[0m %s\n' "$*"; }
-ok()   { printf '\033[1;32m[ OK ]\033[0m %s\n' "$*"; }
-warn() { printf '\033[1;33m[WARN]\033[0m %s\n' "$*" >&2; }
-fail() { printf '\033[1;31m[FAIL]\033[0m %s\n' "$*" >&2; exit 1; }
+TMP_KEY=""
+BACKUP_CONFIG=""
+BACKUP_DROPIN=""
+DROPIN_FILE=""
+DROPIN_CREATED=0
+CONFIG_CHANGED=0
 
-run() {
-  if [ "$DRY_RUN" = "1" ]; then
-    printf '[DRY_RUN] '
-    printf '%q ' "$@"
-    printf '\n'
-  else
-    "$@"
+cleanup() {
+  [[ -n "$TMP_KEY" && -f "$TMP_KEY" ]] && rm -f "$TMP_KEY"
+}
+trap cleanup EXIT
+
+rollback() {
+  warn "正在尝试恢复 SSH 配置..."
+  if [[ -n "$BACKUP_CONFIG" && -f "$BACKUP_CONFIG" ]]; then
+    cp -a "$BACKUP_CONFIG" "$SSHD_CONFIG"
   fi
+  if [[ -n "$DROPIN_FILE" ]]; then
+    if [[ -n "$BACKUP_DROPIN" && -f "$BACKUP_DROPIN" ]]; then
+      cp -a "$BACKUP_DROPIN" "$DROPIN_FILE"
+    elif [[ "$DROPIN_CREATED" -eq 1 ]]; then
+      rm -f "$DROPIN_FILE"
+    fi
+  fi
+  ok "配置回滚操作已完成（如有备份文件，请保留备份以便排查）"
 }
 
 need_root() {
-  [ "$(id -u)" -eq 0 ] || fail "Please run as root, or use: sudo bash $0"
-}
-
-backup_file() {
-  local file="$1"
-  [ -e "$file" ] || return 0
-  local backup="${file}.bak.$(date +%F-%H%M%S)"
-  run cp -a "$file" "$backup"
-  ok "Backup created: $backup"
-}
-
-detect_os() {
-  if [ -r /etc/os-release ]; then
-    # shellcheck disable=SC1091
-    . /etc/os-release
-    ok "Detected OS: ${PRETTY_NAME:-unknown}, ID=${ID:-unknown}, ID_LIKE=${ID_LIKE:-unknown}"
-  else
-    warn "No /etc/os-release found; continuing with generic Linux logic"
-  fi
+  [[ "$(id -u)" -eq 0 ]] || die "请使用 root 执行：sudo bash $0"
+  [[ -r /etc/os-release ]] && . /etc/os-release || true
+  log "系统：${PRETTY_NAME:-Linux}"
 }
 
 find_sshd() {
-  SSHD_BIN="$(command -v sshd || true)"
-  if [ -z "${SSHD_BIN:-}" ] && [ -x /usr/sbin/sshd ]; then
-    SSHD_BIN="/usr/sbin/sshd"
-  fi
-  [ -n "${SSHD_BIN:-}" ] || fail "sshd not found. Please install openssh-server first."
-  ok "Found sshd: $SSHD_BIN"
-
-  SSHD_CONFIG="/etc/ssh/sshd_config"
-  [ -f "$SSHD_CONFIG" ] || fail "SSH main config not found: $SSHD_CONFIG"
-  ok "Found SSH main config: $SSHD_CONFIG"
-
-  SSHD_DIR="/etc/ssh/sshd_config.d"
-  run mkdir -p "$SSHD_DIR"
+  local p
+  for p in "$(command -v sshd 2>/dev/null || true)" \
+           /usr/sbin/sshd /usr/local/sbin/sshd /sbin/sshd; do
+    if [[ -n "$p" && -x "$p" ]]; then SSHD_BIN="$p"; break; fi
+  done
+  [[ -n "${SSHD_BIN:-}" ]] || die "未找到 sshd。请先安装 OpenSSH Server。"
+  ok "sshd：$SSHD_BIN"
 }
 
-find_service() {
-  SSH_SERVICE=""
-  if command -v systemctl >/dev/null 2>&1; then
-    if systemctl list-unit-files ssh.service >/dev/null 2>&1; then
-      SSH_SERVICE="ssh"
-    elif systemctl list-unit-files sshd.service >/dev/null 2>&1; then
-      SSH_SERVICE="sshd"
-    fi
-  fi
+check_target_user() {
+  getent passwd "$SSH_USER" >/dev/null 2>&1 || die "用户不存在：$SSH_USER"
+  USER_HOME="$(getent passwd "$SSH_USER" | awk -F: 'NR==1 {print $6}')"
+  USER_UID="$(id -u "$SSH_USER")"
+  USER_GROUP="$(id -gn "$SSH_USER")"
+  [[ -n "$USER_HOME" && -d "$USER_HOME" ]] || die "用户 home 目录不存在：$USER_HOME"
 }
 
-reload_ssh() {
-  if [ -n "${SSH_SERVICE:-}" ]; then
-    run systemctl reload "$SSH_SERVICE" || run systemctl restart "$SSH_SERVICE"
-  elif command -v service >/dev/null 2>&1; then
-    run service ssh reload || run service sshd reload || run service ssh restart || run service sshd restart
+resolve_authorized_keys() {
+  local paths first
+  paths="$("$SSHD_BIN" -T -C "user=$SSH_USER,host=localhost,addr=127.0.0.1" 2>/dev/null |
+    awk 'tolower($1)=="authorizedkeysfile" {for(i=2;i<=NF;i++) print $i}')"
+  [[ -n "$paths" ]] || die "无法读取 AuthorizedKeysFile；请检查 sshd 配置。"
+  first="$(printf '%s\n' "$paths" | awk 'NR==1 {print $1}')"
+  [[ "$first" != "none" ]] || die "AuthorizedKeysFile 被设置为 none，无法安装公钥。"
+  first="${first//%h/$USER_HOME}"
+  first="${first//%u/$SSH_USER}"
+  first="${first//%U/$USER_UID}"
+  if [[ "$first" = /* ]]; then
+    AUTHORIZED_KEYS="$first"
   else
-    warn "No supported service manager found. Please reload SSH manually."
+    AUTHORIZED_KEYS="$USER_HOME/$first"
   fi
+  AUTHORIZED_KEYS_DIR="$(dirname "$AUTHORIZED_KEYS")"
+  ok "公钥文件：$AUTHORIZED_KEYS"
 }
 
-get_user_home() {
-  USER_HOME="$(getent passwd "$TARGET_USER" | awk -F: '{print $6}')"
-  [ -n "$USER_HOME" ] || fail "User not found: $TARGET_USER"
-  ok "Target user: $TARGET_USER, home=$USER_HOME"
+prepare_key_file() {
+  install -d -m 700 "$AUTHORIZED_KEYS_DIR"
+  chown "$SSH_USER:$USER_GROUP" "$AUTHORIZED_KEYS_DIR"
+  if [[ ! -e "$AUTHORIZED_KEYS" ]]; then
+    install -m 600 /dev/null "$AUTHORIZED_KEYS"
+  fi
+  chown "$SSH_USER:$USER_GROUP" "$AUTHORIZED_KEYS"
+  chmod 600 "$AUTHORIZED_KEYS"
 }
 
-effective_value() {
-  local key="$1"
-  "$SSHD_BIN" -T 2>/dev/null | awk -v k="$(printf '%s' "$key" | tr 'A-Z' 'a-z')" '$1 == k {print $2; exit}'
-}
-
-validate_pubkey_line() {
-  local line="$1"
-  printf '%s\n' "$line" | grep -Eq '^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh.com|sk-ecdsa-sha2-nistp256@openssh.com)[[:space:]][A-Za-z0-9+/=]+([[:space:]].*)?$'
-}
-
-load_pubkey() {
-  local tmp
-  tmp="$(mktemp)"
-  trap 'rm -f "$tmp"' EXIT
-
-  if [ -n "${PUBKEY:-}" ]; then
-    printf '%s\n' "$PUBKEY" > "$tmp"
-    ok "Using public key from PUBKEY environment variable"
+download_key() {
+  TMP_KEY="$(mktemp)"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --connect-timeout 15 --max-time 90 --retry 3 "$PUBLIC_KEY_URL" -o "$TMP_KEY"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q --timeout=15 --tries=3 -O "$TMP_KEY" "$PUBLIC_KEY_URL"
+  elif command -v fetch >/dev/null 2>&1; then
+    fetch -q -o "$TMP_KEY" "$PUBLIC_KEY_URL"
   else
-    log "Downloading public key: $PUBKEY_URL"
-    if command -v curl >/dev/null 2>&1; then
-      curl -fsSL "$PUBKEY_URL" -o "$tmp" || fail "Failed to download public key: $PUBKEY_URL"
-    elif command -v wget >/dev/null 2>&1; then
-      wget -qO "$tmp" "$PUBKEY_URL" || fail "Failed to download public key: $PUBKEY_URL"
-    else
-      fail "Neither curl nor wget is available"
-    fi
-    ok "Downloaded public key"
+    die "缺少 curl、wget 或 fetch，无法下载公钥。"
   fi
-
-  PUBKEY_LINE="$(grep -E '^(ssh-ed25519|ssh-rsa|ecdsa-sha2-|sk-)' "$tmp" | head -n 1 || true)"
-  if [ -z "$PUBKEY_LINE" ]; then
-    warn "First 5 lines of downloaded content:"
-    sed -n '1,5p' "$tmp" >&2 || true
-    fail "No valid SSH public key line found"
-  fi
-  validate_pubkey_line "$PUBKEY_LINE" || fail "Invalid SSH public key line: $PUBKEY_LINE"
+  sed -i 's/\r$//' "$TMP_KEY"
+  [[ -s "$TMP_KEY" ]] || die "公钥文件为空。"
+  command -v ssh-keygen >/dev/null 2>&1 || die "缺少 ssh-keygen，请安装 OpenSSH 客户端工具。"
+  ssh-keygen -l -f "$TMP_KEY" >/dev/null 2>&1 || die "下载内容不是有效 SSH 公钥。"
+  KEY_LINE="$(awk 'NF && $1 !~ /^#/ {print; exit}' "$TMP_KEY")"
+  [[ -n "$KEY_LINE" ]] || die "公钥文件中没有有效内容。"
 }
 
-authorized_keys_path() {
-  local ak first
-  ak="$(effective_value authorizedkeysfile || true)"
-  [ -n "$ak" ] || ak=".ssh/authorized_keys .ssh/authorized_keys2"
-  ok "Effective AuthorizedKeysFile: $ak"
-
-  first="$(printf '%s\n' "$ak" | awk '{print $1}')"
-  case "$first" in
-    /*) AUTH_KEYS="$first" ;;
-    *)  AUTH_KEYS="$USER_HOME/$first" ;;
-  esac
-  ok "Will use authorized_keys file: $AUTH_KEYS"
-}
-
-install_pubkey() {
-  warn "Do NOT close this SSH session. Open another terminal to test key login after this script finishes."
-
-  local ssh_dir
-  ssh_dir="$(dirname "$AUTH_KEYS")"
-  log "Creating and fixing authorized_keys permissions"
-  run mkdir -p "$ssh_dir"
-  run touch "$AUTH_KEYS"
-  run chown -R "$TARGET_USER:$TARGET_USER" "$ssh_dir"
-  run chmod 700 "$ssh_dir"
-  run chmod 600 "$AUTH_KEYS"
-  ok "authorized_keys permissions are ready"
-
-  log "Installing public key into $AUTH_KEYS"
-  if grep -qxF "$PUBKEY_LINE" "$AUTH_KEYS" 2>/dev/null; then
-    ok "Public key already exists; not adding duplicate"
+install_key() {
+  if grep -qxF -- "$KEY_LINE" "$AUTHORIZED_KEYS"; then
+    ok "公钥已存在，跳过重复写入。"
   else
-    if [ "$DRY_RUN" = "1" ]; then
-      printf '[DRY_RUN] append public key to %s\n' "$AUTH_KEYS"
-    else
-      printf '%s\n' "$PUBKEY_LINE" >> "$AUTH_KEYS"
-    fi
-    ok "Public key added"
+    printf '%s\n' "$KEY_LINE" >> "$AUTHORIZED_KEYS"
+    ok "公钥已添加。"
   fi
+  chown "$SSH_USER:$USER_GROUP" "$AUTHORIZED_KEYS"
+  chmod 600 "$AUTHORIZED_KEYS"
 }
 
-show_current_effective() {
-  log "Current effective SSH settings from sshd -T:"
-  "$SSHD_BIN" -T | grep -Ei '^(permitrootlogin|pubkeyauthentication|passwordauthentication|kbdinteractiveauthentication|challengeresponseauthentication|authorizedkeysfile) ' || true
+backup_config() {
+  [[ -f "$SSHD_CONFIG" ]] || die "找不到 SSH 配置文件：$SSHD_CONFIG"
+  BACKUP_CONFIG="${SSHD_CONFIG}.bak.$(date +%Y%m%d-%H%M%S)"
+  cp -a "$SSHD_CONFIG" "$BACKUP_CONFIG"
+  ok "主配置备份：$BACKUP_CONFIG"
 }
 
-show_config_refs() {
-  log "Relevant config lines:"
-  grep -RniE '^[[:space:]]*(Include|PasswordAuthentication|KbdInteractiveAuthentication|ChallengeResponseAuthentication|PermitRootLogin|PubkeyAuthentication|AuthorizedKeysFile)\b' \
-    "$SSHD_CONFIG" "$SSHD_DIR" 2>/dev/null || true
-}
-
-ensure_dropin_include() {
-  if grep -Eqi '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf\b' "$SSHD_CONFIG"; then
-    ok "Main config already includes /etc/ssh/sshd_config.d/*.conf"
-    return 0
-  fi
-
-  warn "Main config does not include /etc/ssh/sshd_config.d/*.conf; adding Include at the top"
-  backup_file "$SSHD_CONFIG"
-  if [ "$DRY_RUN" = "1" ]; then
-    printf '[DRY_RUN] prepend Include to %s\n' "$SSHD_CONFIG"
-  else
-    local tmp
-    tmp="$(mktemp)"
-    {
-      printf 'Include /etc/ssh/sshd_config.d/*.conf\n'
-      cat "$SSHD_CONFIG"
-    } > "$tmp"
-    cat "$tmp" > "$SSHD_CONFIG"
-    rm -f "$tmp"
-  fi
-}
-
-write_policy_dropin() {
-  POLICY_FILE="$SSHD_DIR/$DROPIN_NAME"
-  log "Writing early SSH policy drop-in: $POLICY_FILE"
-  [ -e "$POLICY_FILE" ] && backup_file "$POLICY_FILE"
-
-  if [ "$DRY_RUN" = "1" ]; then
-    printf '[DRY_RUN] write %s\n' "$POLICY_FILE"
-  else
-    cat > "$POLICY_FILE" <<'EOF'
-# Managed by setup-root-ssh-key-login.sh
-# OpenSSH uses the first obtained value for many global options.
-# This file is intentionally named 00-* so it is read before cloud-init files.
-PermitRootLogin prohibit-password
+write_policy() {
+  local policy tmp="" include_line="" dropin_dir=""
+  policy="$MANAGED_MARKER
 PubkeyAuthentication yes
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 ChallengeResponseAuthentication no
-EOF
-    chmod 644 "$POLICY_FILE"
-    chown root:root "$POLICY_FILE"
+PermitRootLogin prohibit-password
+$MANAGED_END"
+
+  # Use the standard OpenSSH drop-in directory only when the main config
+  # explicitly includes its *.conf files. The effective settings are checked
+  # afterward; if another earlier directive wins, the script rolls back.
+  include_line="$(grep -E '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf([[:space:]]|$)' "$SSHD_CONFIG" | head -n1 || true)"
+  dropin_dir="/etc/ssh/sshd_config.d"
+
+  if [[ -n "$include_line" ]]; then
+    install -d -m 755 "$dropin_dir"
+    DROPIN_FILE="$dropin_dir/00-root-key-login.conf"
+    if [[ -e "$DROPIN_FILE" ]]; then
+      BACKUP_DROPIN="${DROPIN_FILE}.bak.$(date +%Y%m%d-%H%M%S)"
+      cp -a "$DROPIN_FILE" "$BACKUP_DROPIN"
+      ok "原 drop-in 配置备份：$BACKUP_DROPIN"
+    else
+      DROPIN_CREATED=1
+    fi
+    printf '%s\n' "$policy" > "$DROPIN_FILE"
+    chmod 644 "$DROPIN_FILE"
+    log "已写入：$DROPIN_FILE"
+  else
+    # Put the managed global policy before all existing directives/includes.
+    # This avoids OpenSSH's first-obtained-value behavior.
+    tmp="$(mktemp)"
+    awk -v s="$MANAGED_MARKER" -v e="$MANAGED_END" '
+      $0==s {skip=1; next}
+      $0==e {skip=0; next}
+      !skip {print}
+    ' "$SSHD_CONFIG" > "$tmp"
+    {
+      printf '%s\n' "$policy"
+      cat "$tmp"
+    } > "${tmp}.new"
+    cat "${tmp}.new" > "$SSHD_CONFIG"
+    rm -f "$tmp" "${tmp}.new"
+    CONFIG_CHANGED=1
+    log "已在主配置文件开头写入策略。"
   fi
-  ok "SSH policy drop-in written"
 }
 
-syntax_check() {
-  log "Checking sshd config syntax"
-  "$SSHD_BIN" -t || fail "sshd config syntax check failed; SSH was not reloaded"
-  ok "sshd config syntax is OK"
+verify_policy() {
+  local effective
+  "$SSHD_BIN" -t -f "$SSHD_CONFIG"
+  effective="$("$SSHD_BIN" -T -f "$SSHD_CONFIG" -C "user=$SSH_USER,host=localhost,addr=127.0.0.1")"
+  printf '%s\n' "$effective" | grep -qi '^pubkeyauthentication yes$' ||
+    die "验证失败：PubkeyAuthentication 未生效。"
+  printf '%s\n' "$effective" | grep -qi '^passwordauthentication no$' ||
+    die "验证失败：PasswordAuthentication 未生效。"
+  printf '%s\n' "$effective" | grep -qi '^permitrootlogin prohibit-password$' ||
+    printf '%s\n' "$effective" | grep -qi '^permitrootlogin without-password$' ||
+    die "验证失败：PermitRootLogin 未生效为 prohibit-password。"
+  printf '%s\n' "$effective" | grep -qi '^kbdinteractiveauthentication no$' ||
+    warn "当前 OpenSSH 未确认 KbdInteractiveAuthentication=no，请检查版本及最终配置。"
+  ok "sshd 语法及有效策略验证通过。"
 }
 
-verify_effective() {
-  log "Verifying effective SSH settings"
-  local prl pka pa kia
-  prl="$(effective_value permitrootlogin || true)"
-  pka="$(effective_value pubkeyauthentication || true)"
-  pa="$(effective_value passwordauthentication || true)"
-  kia="$(effective_value kbdinteractiveauthentication || true)"
-
-  [ "$pka" = "yes" ] || fail "PubkeyAuthentication is not yes; current=$pka"
-
-  if [ "$pa" != "no" ]; then
-    show_current_effective
-    show_config_refs
-    fail "PasswordAuthentication is not no; current=$pa. Check the earliest matching config line above."
+restart_ssh() {
+  # Prefer reload to avoid dropping existing sessions.
+  if command -v systemctl >/dev/null 2>&1; then
+    local unit
+    for unit in ssh.service sshd.service; do
+      if systemctl cat "$unit" >/dev/null 2>&1; then
+        systemctl reload "$unit" 2>/dev/null || systemctl restart "$unit"
+        return
+      fi
+    done
   fi
-
-  [ "$kia" = "no" ] || fail "KbdInteractiveAuthentication is not no; current=$kia"
-
-  case "$prl" in
-    prohibit-password|without-password|forced-commands-only)
-      ok "PermitRootLogin=$prl; root password login is disabled and key login is allowed"
-      ;;
-    yes)
-      fail "PermitRootLogin is still yes; root password login may still be possible"
-      ;;
-    no)
-      fail "PermitRootLogin is no; root key login would also be disabled"
-      ;;
-    *)
-      warn "PermitRootLogin=$prl; please review manually"
-      ;;
-  esac
-
-  ok "Verification passed: root key login is configured and SSH password login is disabled"
+  if command -v rc-service >/dev/null 2>&1; then
+    rc-service sshd reload 2>/dev/null || rc-service sshd restart
+    return
+  fi
+  if command -v service >/dev/null 2>&1; then
+    service ssh reload 2>/dev/null || service ssh restart 2>/dev/null ||
+      service sshd reload 2>/dev/null || service sshd restart
+    return
+  fi
+  die "无法识别 SSH 服务管理方式；配置已写入但未重载，请手动重载 ssh/sshd。"
 }
 
 main() {
   need_root
-  detect_os
   find_sshd
-  find_service
-  get_user_home
-  authorized_keys_path
-  load_pubkey
-  install_pubkey
+  check_target_user
+  [[ "$SSH_USER" == "root" ]] || warn "目标用户不是 root；脚本仍会关闭该用户的密码认证策略。"
+  resolve_authorized_keys
+  prepare_key_file
+  download_key
+  install_key
+  backup_config
 
-  show_current_effective
-  show_config_refs
+  if ! write_policy; then
+    rollback
+    die "写入 SSH 策略失败。"
+  fi
 
-  log "Backing up SSH main config"
-  backup_file "$SSHD_CONFIG"
+  if ! verify_policy; then
+    rollback
+    "$SSHD_BIN" -t -f "$SSHD_CONFIG" || true
+    die "SSH 配置验证失败，已尝试回滚。"
+  fi
 
-  ensure_dropin_include
-  write_policy_dropin
-  syntax_check
+  if ! restart_ssh; then
+    rollback
+    die "SSH 服务重载/重启失败，已尝试回滚。"
+  fi
 
-  log "Reloading SSH service"
-  reload_ssh
-  ok "SSH service reloaded/restarted"
-
-  verify_effective
-
+  ok "配置完成。"
   printf '\n'
-  ok "Done. Keep this session open, then test from another terminal: ssh %s@YOUR_SERVER_IP\n" "$TARGET_USER"
+  warn "不要关闭当前 SSH 窗口。请另开终端测试："
+  printf '  ssh -i ~/.ssh/id_ed25519 %s@服务器IP\n' "$SSH_USER"
+  warn "确认密钥登录成功后，再关闭当前会话。"
+  printf '\n'
+  log "公钥文件：$AUTHORIZED_KEYS"
+  log "配置备份：$BACKUP_CONFIG"
 }
 
 main "$@"
